@@ -15,7 +15,8 @@ from typing import Any
 import gradio as gr
 
 from gradio_backend import (
-    list_performance_runs,
+    evaluate_selected_runs,
+    performance_dashboard,
     run_route1,
     run_route2,
     run_route3,
@@ -155,6 +156,21 @@ html, body, .gradio-container {
 .eval-card .label { color:#7a8798; font-size:12px; margin-bottom:8px; }
 .eval-card .value { color:#1f2937; font-size:22px; font-weight:720; }
 .eval-card .sub { color:#929cab; font-size:11px; margin-top:6px; }
+.eval-chart {
+  background:#fff; border:1px solid var(--mm-border); border-radius:12px;
+  padding:16px; margin:8px 0 18px;
+}
+.eval-chart-title { color:var(--mm-ink); font-weight:700; margin-bottom:14px; }
+.eval-bar-row {
+  display:grid; grid-template-columns:72px minmax(80px,1fr) 72px;
+  align-items:center; gap:12px; margin:10px 0; color:#586579; font-size:13px;
+}
+.eval-bar-track { height:12px; background:#f0f2f5; border-radius:20px; overflow:hidden; }
+.eval-bar { height:100%; border-radius:20px; }
+.eval-bar.route-one { background:#f45b0b; }
+.eval-bar.route-two { background:#344b68; }
+.eval-chart-note { color:#7a8798; font-size:12px; line-height:1.7; margin-top:12px; }
+.eval-section-title { margin:20px 0 8px; color:var(--mm-ink); font-weight:700; }
 footer { display:none !important; }
 
 /* Keep viewport and audio layout stable when waveform mounts/resizes. */
@@ -435,28 +451,39 @@ def _result_panel(route: str):
     return status, kpi, transcript, summary, timeline, log, metadata, archive
 
 
-def _eval_cards(count: int) -> str:
-    return f"""
-    <div class="eval-cards">
-      <div class="eval-card"><div class="label">完整路线运行记录</div>
-        <div class="value">{count}</div><div class="sub">从 outputs 中读取</div></div>
-      <div class="eval-card"><div class="label">CER / WER</div>
-        <div class="value">待评测</div><div class="sub">需要参考转写</div></div>
-      <div class="eval-card"><div class="label">ROUGE-L</div>
-        <div class="value">待评测</div><div class="sub">需要参考摘要</div></div>
-      <div class="eval-card"><div class="label">人工质量指标</div>
-        <div class="value">待核查</div><div class="sub">决策、行动项与证据支持度</div></div>
-    </div>
-    """
-
-
 def refresh_evaluation():
-    rows, note = list_performance_runs()
+    dashboard, rows, note, route1_choices, route2_choices = performance_dashboard()
     return (
-        _eval_cards(len(rows)),
+        dashboard,
         rows,
         note,
+        gr.update(
+            choices=route1_choices,
+            value=route1_choices[0][1] if route1_choices else None,
+        ),
+        gr.update(
+            choices=route2_choices,
+            value=route2_choices[0][1] if route2_choices else None,
+        ),
     )
+
+
+def evaluate_quality_callback(
+    reference_transcript,
+    reference_summary,
+    route1_run_id,
+    route2_run_id,
+):
+    try:
+        rows, note = evaluate_selected_runs(
+            route1_run_id,
+            route2_run_id,
+            reference_transcript,
+            reference_summary,
+        )
+        return rows, note
+    except Exception as exc:
+        return [], f"质量评估未完成：{type(exc).__name__}: {exc}"
 
 
 BRAND_HEADER = """
@@ -670,46 +697,112 @@ with gr.Blocks(
                 )
 
             # =========================================================
-            # 04 性能评估：读取真实 run.json，不补造指标
+            # 04 性能评估：只比较路线一与路线二
             # =========================================================
             with gr.Tab("04 性能评估"):
                 gr.Markdown(
-                    "### 实验性能总览\n"
-                    "汇总项目 outputs 目录中已保存的真实路线运行记录。"
-                    "演示数据不纳入实验统计，缺失指标显示为不可用或待评测。"
+                    "### 双路线性能评估中心\n"
+                    "只比较 01 级联处理与 02 原生语音大模型。"
+                    "速度指标来自真实完整运行记录；质量指标必须使用人工参考答案。"
                 )
-                eval_cards = gr.HTML(_eval_cards(0))
+                eval_dashboard = gr.HTML(
+                    '<div class="eval-chart-note">正在读取路线一和路线二的运行记录……</div>'
+                )
                 with gr.Row():
-                    refresh_btn = gr.Button("↻  刷新评估数据", variant="primary")
-                    eval_note = gr.Markdown("点击刷新，读取当前项目的实验记录。")
+                    refresh_btn = gr.Button("↻  刷新运行数据", variant="primary")
+                    eval_note = gr.Markdown("自动读取 outputs 中已完成的真实运行记录。")
                 eval_table = gr.Dataframe(
                     headers=[
                         "处理路线", "运行记录", "音频时长（秒）",
-                        "处理耗时（秒）", "RTF", "说话人数/轨道数", "运行时间（UTC）",
+                        "端到端耗时（秒）", "RTF", "检测说话人数",
+                        "模型", "运行时间（UTC）",
                     ],
                     value=[],
-                    datatype=["str", "str", "str", "str", "str", "str", "str"],
+                    datatype=["str", "str", "str", "str", "str", "str", "str", "str"],
                     interactive=False,
                     wrap=True,
                     show_search=True,
                     max_height=420,
                 )
+
+                gr.Markdown("### 生成质量评估")
+                gr.Markdown(
+                    "选择同一音频分别运行路线一和路线二的记录，然后直接在下方文本框输入或粘贴该音频对应的人工参考转写和人工参考摘要。"
+                    "两份参考文本会同时用于评估所选路线；没有填写的参考文本，对应指标将不计算。"
+                )
+                with gr.Row(equal_height=False):
+                    with gr.Column(scale=1):
+                        route1_eval_run = gr.Dropdown(
+                            label="路线一运行记录",
+                            choices=[],
+                            value=None,
+                            interactive=True,
+                            allow_custom_value=False,
+                        )
+                    with gr.Column(scale=1):
+                        route2_eval_run = gr.Dropdown(
+                            label="路线二运行记录",
+                            choices=[],
+                            value=None,
+                            interactive=True,
+                            allow_custom_value=False,
+                        )
+                with gr.Row(equal_height=False):
+                    with gr.Column(scale=1):
+                        reference_transcript = gr.Textbox(
+                            label="人工参考转写",
+                            placeholder="请在这里输入或粘贴人工校对后的完整会议转写……",
+                            lines=9,
+                            max_lines=20,
+                        )
+                    with gr.Column(scale=1):
+                        reference_summary = gr.Textbox(
+                            label="人工参考摘要",
+                            placeholder="请在这里输入或粘贴人工整理的会议摘要……",
+                            lines=9,
+                            max_lines=20,
+                        )
+                quality_btn = gr.Button("计算生成质量指标", variant="primary")
+                quality_table = gr.Dataframe(
+                    headers=["处理路线", "运行记录", "CER ↓", "WER ↓", "ROUGE-L F1 ↑"],
+                    value=[],
+                    datatype=["str", "str", "str", "str", "str"],
+                    interactive=False,
+                    wrap=True,
+                )
+                quality_note = gr.Markdown(
+                    "等待质量评估。CER/WER 越低越好；ROUGE-L F1 越高越好。"
+                )
                 refresh_btn.click(
                     refresh_evaluation,
                     inputs=[],
-                    outputs=[eval_cards, eval_table, eval_note],
+                    outputs=[
+                        eval_dashboard, eval_table, eval_note,
+                        route1_eval_run, route2_eval_run,
+                    ],
                     show_progress="hidden",
+                    scroll_to_output=False,
+                )
+                quality_btn.click(
+                    evaluate_quality_callback,
+                    inputs=[
+                        reference_transcript, reference_summary,
+                        route1_eval_run, route2_eval_run,
+                    ],
+                    outputs=[quality_table, quality_note],
+                    show_progress="minimal",
                     scroll_to_output=False,
                 )
                 gr.Markdown(
                     """
-#### 指标说明
+#### 指标口径
 
-- **RTF** = 端到端处理耗时 ÷ 音频时长；小于 1 表示快于实时。是否包含冷启动以对应运行记录为准。
-- **CER / WER**：需要人工参考转写，运行 `scripts.evaluate` 后才可填写；路线二没有逐字时间戳，不能假装具备词级对齐。
-- **ROUGE-L**：需要参考摘要，且应保持参考摘要与生成摘要语言一致。
-- **决策 / 行动项 F1、负责人正确率、截止日期正确率、无依据陈述比例**：需要人工标注与核查，当前不会自动生成分数。
-- 路线三使用独立参与者录音，输入条件不同于单路混音，不能直接据此宣称算法优于路线一或路线二。
+- **端到端耗时**：从路线启动到转写和摘要结果生成完成；两条路线均优先读取各自 `run.json` 的总耗时。
+- **RTF** = 端到端耗时 ÷ 音频时长；越低越快。只有输入音频 SHA256 相同的记录才用于直接判断两条路线谁更快。
+- **CER**：字符错误率；**WER**：基于 jieba 中文分词的词错误率，二者越低越好。
+- **ROUGE-L F1**：生成摘要与人工参考摘要的字符级最长公共子序列指标，越高越好。
+- 说话人数只适用于路线一；路线二的原生语音模型不提供该项，因此显示为“不提供”，不视为缺失。
+- 质量评估结果会保存到 `outputs/evaluation/`。请确保参考转写和参考摘要对应所选的同一段音频。
                     """
                 )
 
@@ -722,9 +815,12 @@ with gr.Blocks(
     demo.load(
         refresh_evaluation,
         inputs=[],
-        outputs=[eval_cards, eval_table, eval_note],
-                    show_progress="hidden",
-                    scroll_to_output=False,
+        outputs=[
+            eval_dashboard, eval_table, eval_note,
+            route1_eval_run, route2_eval_run,
+        ],
+        show_progress="hidden",
+        scroll_to_output=False,
     )
 
 

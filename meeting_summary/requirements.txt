@@ -11,3 +11,5 @@ sherpa-onnx>=1.12,<3
 requests>=2.31,<3
 gradio==6.32.0
 jiwer>=3,<5
+jieba>=0.42.1,<1
+jiwer>=4.0,<5
