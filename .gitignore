@@ -15,3 +15,17 @@
 *.zip
 *.tar.bz2
 *.part
+
+# Local test data
+**/data/local_test/
+
+# Private API configuration
+**/.env.*
+!**/.env.template
+
+# Gradio temporary files
+**/.gradio/
+**/flagged/
+
+# Python test cache
+**/.pytest_cache/

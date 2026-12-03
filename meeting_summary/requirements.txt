@@ -1,6 +1,15 @@
 openai>=1.55,<3
+funasr>=1.4.16,<2
+modelscope>=1.20,<2
+torch>=2.2
+torchaudio>=2.2
 faster-whisper>=1.1,<2
+soundfile>=0.12,<1
 streamlit>=1.40,<2
 python-dotenv>=1.0,<2
 sherpa-onnx>=1.12,<3
 requests>=2.31,<3
+gradio==6.32.0
+jiwer>=3,<5
+jieba>=0.42.1,<1
+jiwer>=4.0,<5

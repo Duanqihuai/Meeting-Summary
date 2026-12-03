@@ -1,1 +1,11 @@
-"""路线二：语音大模型直接理解分块录音，再归并摘要。"""
+
+"""
+路线二：原生语音大模型。
+
+使用 Qwen-Omni 直接完成会议音频
+转写与摘要生成。
+"""
+
+from .pipeline import run_native
+
+__all__ = ["run_native"]
