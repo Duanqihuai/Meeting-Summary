@@ -189,14 +189,32 @@ attempt_01_failed保留了第一次在JSON写入阶段失败的记录，该次�
     md = ["# 最终会议摘要（DeepSeek实际生成）", "", summary["overview"], "",
           "> 原音频为英语；下文为模型生成的中文摘要。SPEAKER编号为匿名模型标签，责任归属需复核。", ""]
     html_parts = []
-    for key, title in [("decisions", "主要决定"), ("actions", "行动项"), ("risks", "风险与待确认事项")]:
+    if "key_points" in summary:
+        sections = [
+            ("key_points", "point", "会议要点"),
+            ("speaker_views", "viewpoint", "每个人的观点"),
+            ("tasks", "task", "任务与负责人"),
+            ("risks_or_disagreements", "text", "风险、分歧与未决事项"),
+        ]
+    else:
+        sections = [
+            ("decisions", "text", "主要决定"),
+            ("actions", "text", "行动项"),
+            ("risks", "text", "风险与待确认事项"),
+        ]
+    for key, text_key, title in sections:
         md += ["## " + title, ""]
         cards = []
         for row in summary[key]:
-            suffix = f"；负责人：{row.get('owner') or '待确认'}；期限：{row.get('deadline') or '未明确'}" if key == "actions" else ""
-            md += [f"- {row['text']}{suffix}（证据：{', '.join(row['evidence_ids'])}）"]
+            text = str(row[text_key])
+            if key == "speaker_views":
+                text = f"{row.get('speaker') or 'UNKNOWN'}：{text}"
+            if key in ("actions", "tasks"):
+                text = text.rstrip("。；; ")
+            suffix = f"；负责人：{row.get('owner') or '待确认'}；期限：{row.get('deadline') or '未明确'}" if key in ("actions", "tasks") else ""
+            md += [f"- {text}{suffix}（证据：{', '.join(row['evidence_ids'])}）"]
             buttons = " ".join(f"<button class='evidence' data-id='{html.escape(sid, quote=True)}' data-start='{ids[sid]['start']}'>{html.escape(sid)} · {ids[sid]['start']:.1f}s</button>" for sid in row["evidence_ids"])
-            cards.append(f"<article><p>{html.escape(row['text'] + suffix)}</p><div>{buttons}</div></article>")
+            cards.append(f"<article><p>{html.escape(text + suffix)}</p><div>{buttons}</div></article>")
         md.append("")
         html_parts.append(f"<h2>{title}</h2>" + "".join(cards))
     (root / "最终会议摘要.md").write_text("\n".join(md), encoding="utf-8")

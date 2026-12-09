@@ -46,11 +46,14 @@ class ClientTests(unittest.TestCase):
 
     def test_deepseek_disables_reasoning(self):
         def handler(request):
-            self.assertEqual(json.loads(request.content)["thinking"], {"type": "disabled"})
+            body = json.loads(request.content)
+            self.assertEqual(body["thinking"], {"type": "disabled"})
+            self.assertEqual(body["max_tokens"], 8192)
             return httpx.Response(200, json={"id": "x", "object": "chat.completion", "created": 0, "model": "deepseek-flash",
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}]})
         client = self.make_client(handler)
         client.base = "https://api.deepseek.com"
+        client.text_max_tokens = 8192
         self.assertEqual(client.text("规则", "材料"), "OK")
 
 

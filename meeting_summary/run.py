@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from common.core import (
+    SUMMARY_SCHEMA_VERSION,
     read_json,
     write_json,
     digest,
@@ -137,6 +138,12 @@ def main():
         "--skip-final-review",
         action="store_true",
         help="关闭路线一的全文证据复核"
+    )
+
+    p.add_argument(
+        "--final-review",
+        action="store_true",
+        help="文本/GSS 摘要时启用全文证据复核"
     )
 
     args = p.parse_args()
@@ -453,8 +460,14 @@ def main():
             )
 
             meta["full_transcript_review"] = (
-                args.route == "1"
-                and not args.skip_final_review
+                (
+                    args.route == "1"
+                    and not args.skip_final_review
+                )
+                or (
+                    args.route in ("text", "3")
+                    and args.final_review
+                )
             )
 
             summary = summarize(
@@ -465,6 +478,8 @@ def main():
                     "full_transcript_review"
                 ]
             )
+
+        meta["summary_schema"] = SUMMARY_SCHEMA_VERSION
 
         # =====================================
         # 保存原有路线结果

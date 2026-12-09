@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import html
 import json
+import os
 from typing import Any
 
 import gradio as gr
@@ -18,6 +19,7 @@ from gradio_backend import (
     evaluate_selected_runs,
     performance_dashboard,
     run_route1,
+    run_route1_gss,
     run_route2,
     run_route3,
 )
@@ -379,7 +381,28 @@ def _safe_call(fn, route: str, *args):
         )
 
 
-def route1_callback(audio, language, device, enable_diarization):
+def _toggle_gss_controls(enabled: bool):
+    return (
+        gr.update(visible=bool(enabled)),
+        gr.update(
+            value=True,
+            interactive=not bool(enabled),
+        ),
+        gr.update(
+            value="cuda" if enabled else "cpu",
+            interactive=not bool(enabled),
+        ),
+    )
+
+
+def route1_callback(
+    audio,
+    language,
+    device,
+    enable_diarization,
+    gss_enabled,
+    gss_num_speakers,
+):
     if not audio:
         yield (
             "请先上传会议音频。",
@@ -387,9 +410,19 @@ def route1_callback(audio, language, device, enable_diarization):
             "", "等待分析结果。", _timeline_html([], "1"), "", {}, None,
         )
         return
-    yield from _safe_call(
-        run_route1, "1", audio, language, device, not enable_diarization
-    )
+    if gss_enabled:
+        yield from _safe_call(
+            run_route1_gss,
+            "1",
+            audio,
+            language,
+            "cuda",
+            gss_num_speakers,
+        )
+    else:
+        yield from _safe_call(
+            run_route1, "1", audio, language, device, not enable_diarization
+        )
 
 
 def route2_callback(audio, task):
@@ -560,6 +593,32 @@ with gr.Blocks(
                             label="说话人分离",
                             elem_classes=["mm-checkbox"],
                         )
+                        gss_enable = gr.Checkbox(
+                            value=False,
+                            label="启用 GSS 全自动增强（AliMeeting 多通道）",
+                            info=(
+                                "默认关闭。打开后使用多通道重叠检测、"
+                                "GSS 分离、逐人 SenseVoice 和 CUDA；"
+                                "全自动运行不需要 TextGrid。"
+                            ),
+                            elem_classes=["mm-checkbox"],
+                        )
+                        with gr.Group(
+                            visible=False,
+                            elem_id="gss-options",
+                        ) as gss_options:
+                            gss_num_speakers = gr.Number(
+                                value=-1,
+                                precision=0,
+                                minimum=-1,
+                                label="已知参会人数（-1 自动估计）",
+                            )
+                            gr.Markdown(
+                                "GSS 模式要求 16 kHz 多通道 WAV。"
+                                "运行完全不读取 TextGrid：日志、重叠检测、"
+                                "分离和 ASR 均只使用音频。",
+                                elem_classes=["panel-hint"],
+                            )
                         with gr.Row(elem_id="route1-settings-row"):
                             language1 = gr.Dropdown(
                                 choices=[("中文", "zh"), ("English", "en"), ("自动", "auto")],
@@ -578,9 +637,27 @@ with gr.Blocks(
                     elem_classes=["panel-hint"],
                 )
                 out1 = _result_panel("1")
+                gss_enable.change(
+                    _toggle_gss_controls,
+                    inputs=[gss_enable],
+                    outputs=[
+                        gss_options,
+                        enable_diarization,
+                        device1,
+                    ],
+                    queue=False,
+                    show_progress="hidden",
+                )
                 run1.click(
                     route1_callback,
-                    inputs=[audio1, language1, device1, enable_diarization],
+                    inputs=[
+                        audio1,
+                        language1,
+                        device1,
+                        enable_diarization,
+                        gss_enable,
+                        gss_num_speakers,
+                    ],
                     outputs=list(out1),
                     show_progress="hidden",
                     scroll_to_output=False,
@@ -827,10 +904,10 @@ with gr.Blocks(
 if __name__ == "__main__":
     demo.queue(default_concurrency_limit=1)
     demo.launch(
-        server_name="127.0.0.1",
-        server_port=7860,
+        server_name=os.environ.get("MEETMIND_SERVER_NAME", "127.0.0.1"),
+        server_port=int(os.environ.get("MEETMIND_SERVER_PORT", "7860")),
         share=False,
-        inbrowser=True,
+        inbrowser=os.environ.get("MEETMIND_OPEN_BROWSER", "0") == "1",
         theme=APP_THEME,
         css=CUSTOM_CSS,
     )

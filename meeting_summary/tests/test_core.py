@@ -6,13 +6,25 @@ import tempfile
 import unittest
 import wave
 from pathlib import Path
-from common.core import parse_summary, check_evidence, summarize, validate_segments
+from common.core import (
+    check_evidence,
+    parse_summary,
+    save_result,
+    summarize,
+    validate_segments,
+)
 from common.audio import chunks
 from scripts.evaluate import edit_distance, rouge_l, overlap_ratio
 
 
 def summary(sid):
-    return {"overview": "测试", "decisions": [{"text": "决定", "evidence_ids": [sid]}], "actions": [], "risks": []}
+    return {
+        "overview": "测试",
+        "key_points": [{"point": "要点", "evidence_ids": [sid]}],
+        "speaker_views": [],
+        "tasks": [],
+        "risks_or_disagreements": [],
+    }
 
 
 class Tests(unittest.TestCase):
@@ -22,7 +34,25 @@ class Tests(unittest.TestCase):
 
     def test_schema_rejected(self):
         with self.assertRaises(ValueError):
-            parse_summary('{"overview":"x", "decisions":[], "actions":[{"text":"x","evidence_ids":[]}],"risks":[]}')
+            parse_summary(
+                '{"overview":"x", "key_points":[], '
+                '"speaker_views":[], "tasks":[{"task":"x","owner":null,'
+                '"deadline":null,"evidence_ids":[]}], '
+                '"risks_or_disagreements":[]}'
+            )
+
+    def test_speaker_view_must_match_cited_evidence(self):
+        payload = summary("s1")
+        payload["speaker_views"] = [{
+            "speaker": "SPEAKER_02",
+            "viewpoint": "观点",
+            "evidence_ids": ["s1"],
+        }]
+        with self.assertRaises(ValueError):
+            check_evidence(
+                payload,
+                {"s1": {"id": "s1", "speaker": "SPEAKER_01"}},
+            )
 
     def test_duplicate_ids_rejected(self):
         with self.assertRaises(ValueError):
@@ -36,7 +66,7 @@ class Tests(unittest.TestCase):
                 return json.dumps(summary("fake" if self.count == 1 else "s1"))
         client = Fake()
         result = summarize([{"id": "s1", "text": "会议内容"}], client)
-        self.assertEqual(result["decisions"][0]["evidence_ids"], ["s1"])
+        self.assertEqual(result["key_points"][0]["evidence_ids"], ["s1"])
         self.assertEqual(client.count, 2)
 
     def test_final_review_receives_original_evidence(self):
@@ -69,11 +99,39 @@ class Tests(unittest.TestCase):
         class Fake:
             def text(self, system, payload):
                 data = json.loads(payload)
-                sid = data[0].get("id") or data[0]["decisions"][0]["evidence_ids"][0]
+                sid = (
+                    data[0].get("id")
+                    or data[0]["key_points"][0]["evidence_ids"][0]
+                )
                 return json.dumps(summary(sid))
         rows = [{"id": f"s{i}", "text": "讨论内容" * 80} for i in range(8)]
         result = summarize(rows, Fake(), budget=1000)
-        self.assertEqual(result["decisions"][0]["evidence_ids"], ["s0"])
+        self.assertEqual(result["key_points"][0]["evidence_ids"], ["s0"])
+
+    def test_save_result_writes_new_minutes_sections(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            save_result(
+                out,
+                [{
+                    "id": "s1",
+                    "start": 0,
+                    "end": 1,
+                    "speaker": "SPEAKER_01",
+                    "text": "内容",
+                }],
+                summary("s1"),
+                {"status": "completed"},
+                [],
+            )
+            markdown = (out / "summary.md").read_text(encoding="utf-8")
+        for heading in (
+            "## 会议要点",
+            "## 每个人的观点",
+            "## 任务与负责人",
+            "## 风险、分歧与未决事项",
+        ):
+            self.assertIn(heading, markdown)
 
     def test_metrics(self):
         self.assertEqual(edit_distance("abc", "axc"), 1)

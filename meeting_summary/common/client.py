@@ -13,6 +13,10 @@ class Client:
         if not all((key, base, self.model)):
             raise ValueError(f"请在 .env 配置 {prefix}_API_KEY、{prefix}_BASE_URL、{prefix}_MODEL")
         self.base = base
+        is_deepseek = (urlparse(base).hostname or "").endswith("deepseek.com")
+        self.text_max_tokens = int(
+            os.getenv(prefix + "_MAX_TOKENS", "8192" if is_deepseek else "4096")
+        )
         self.api = OpenAI(api_key=key, base_url=base, timeout=180, max_retries=2)
         self.calls = []
 
@@ -25,7 +29,7 @@ class Client:
         response = self.api.chat.completions.create(
             model=self.model, messages=[{"role": "system", "content": system},
                                        {"role": "user", "content": text}],
-            max_tokens=4096, **options)
+            max_tokens=self.text_max_tokens, **options)
         content = response.choices[0].message.content or ""
         self.calls.append({"model": self.model, "response_model": response.model, "request_id": response.id,
                            "seconds": time.perf_counter() - start, "finish_reason": response.choices[0].finish_reason,

@@ -1,0 +1,5 @@
+# Windows/Linux official GSS numerical backend.
+# CUDA 12 wheels work with a newer backward-compatible NVIDIA driver.
+# On Windows, [ctk] supplies the headers required by CuPy's NVRTC kernels.
+cupy-cuda12x[ctk]>=14.0,<15
+cached-property>=2,<3

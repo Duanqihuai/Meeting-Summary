@@ -6,6 +6,38 @@
 
 本地 ASR 默认使用 **SenseVoiceSmall**（FunASR），并通过 CTC 强制对齐输出词级时间戳。`faster-whisper` 仍保留用于音频解码和旧实验兼容，但不再作为默认识别模型。
 
+AliMeeting 多通道远场实验已加入独立重叠检测、官方 GSS
+（WPE + cACGMM + Souden MVDR）、每个匿名说话人的 SenseVoice 识别和
+cpCER。完整命令、输出结构和 60 秒四人真实结果见
+[AliMeeting GSS 与 cpCER](docs/05_AliMeeting_GSS_cpCER.md)。受控实验的
+cpCER 为 9.09%，全自动实验为 53.29%；两者差距来自日志聚类，而不是
+把分离失败隐藏在普通 CER 中。
+
+Gradio 的“01 级联处理”现已提供“启用 GSS 全自动增强”开关，默认关闭。
+打开后只使用音频并可指定参会人数，不读取 TextGrid；随后使用 CUDA
+运行重叠检测、GSS 和逐人识别。关闭后仍使用原级联方法。
+
+最新 GitHub 分支与 GSS 全自动方法已在 AliMeeting Eval 全部 8 场的前
+120 秒上做配对评测：GSS 将 cpCER 从 47.16% 降至 23.93%、真实重叠区
+CER 从 92.23% 降至 63.41%，普通 CER 则从 20.45% 小幅升至 23.05%。
+完整数据、逐场结果和成本见
+[两种方法对比](docs/06_AliMeeting_method_comparison.md)。
+
+2026-12-09 的双数据集全量实验已覆盖 AMI 三场完整 Array1 会议和
+AliMeeting Eval 全部 8 场，共 6.12 小时；结果见
+[GSS 开关全量实验](../experiments/GSS_TOGGLE_DUAL_DATASET_20261209.md)。
+
+AliMeeting 三人会议 `R8008_M8013` 的 GSS 纪要对比也已完成。两次匿名
+大模型评审直接以数据集的 TextGrid 转录为参考，平均总分为 GSS 关闭
+**84.5**、GSS 打开 **87.5**；从参考转录再生成的摘要只用于辅助词面诊断，
+不作为 gold。详见
+[三人会议纪要实验](../experiments/ALIMEETING_3SPEAKER_SUMMARY_20261209.md)。
+
+AliMeeting Eval 全部三场两人会议也已完成同样的 TextGrid 参考评估：
+GSS 关闭、打开的宏观总体分数分别为 **68.83** 和 **80.00**，GSS 打开在
+三场均胜，尤其改善了说话人观点和任务归属。详见
+[两人会议纪要实验](../experiments/ALIMEETING_2SPEAKER_SUMMARY_20261209.md)。
+
 路线一已加入自动说话人模型，并完成真实DeepSeek端到端调用。最新结果在 [独立测试说明](../Route1_test_20261118/测试说明.md)，另有 [机器输出与回放](../Route1_test_20261118/查看会议摘要.html) 和明确标注修改依据的 [审阅整理版纪要](../Route1_test_20261118/会议摘要_审阅整理版.md)。
 
 ## 先选哪条路线
@@ -117,6 +149,8 @@ ffmpeg -i input.mp3 -ac 1 -ar 16000 -c:a pcm_s16le data/raw/meeting.wav
 下载工具记录 URL、许可证说明、大小、SHA256；已有文件不重复下载。默认 AMI 样例用于调试，不是完整测试集。详见 [数据选择](docs/01_方案与数据集.md)、[实验设计](docs/02_实验设计与评测.md)、[报告草稿](docs/03_实验报告草稿.md)。
 
 每次成功生成 `segments.json`、`summary.json`、`summary.md`、`run.json`、`raw_calls.json`。引用检查只确保编号存在，不保证事实正确。实际模型回复、token 用量、总耗时保留在本地；失败时写 `status=failed`，不伪造成功摘要。原始响应和转写包含会议内容，提交前按实际数据授权处理。
+
+正式摘要结构为 `overview / key_points / speaker_views / tasks / risks_or_disagreements`。网页“智能摘要”直接展示对应的会议要点、每个人的观点、任务与负责人、风险分歧；后端同时校验证据编号、观点说话人与引用片段是否一致。GSS 自动摘要会启用全文证据复核。
 
 ```powershell
 .\.venv\Scripts\python.exe -m scripts.export_text outputs/ami_r1/segments.json outputs/asr.txt

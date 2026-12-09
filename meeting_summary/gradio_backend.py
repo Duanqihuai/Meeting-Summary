@@ -11,12 +11,14 @@ import hashlib
 import html
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 import uuid
 import wave
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -213,7 +215,11 @@ def _run_cli(
 ) -> dict[str, Any]:
     OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
     run_dir = OUTPUT_ROOT / run_id
-    command = [sys.executable, "-u", str(PROJECT_ROOT / "run.py"), *args,
+    analysis_python = (
+        os.environ.get("MEETMIND_ANALYSIS_PYTHON", "").strip()
+        or sys.executable
+    )
+    command = [analysis_python, "-u", str(PROJECT_ROOT / "run.py"), *args,
                "--out", str(run_dir)]
     started = time.perf_counter()
     try:
@@ -284,6 +290,360 @@ def run_route1(
     return _run_cli(
         "01 级联处理", run_id, args, audio_path=audio
     )
+
+
+def _gss_segments(run_dir: Path) -> list[dict[str, Any]]:
+    """Convert per-speaker GSS ASR output into the common segment schema."""
+    rows: list[dict[str, Any]] = []
+    for asr_path in sorted((run_dir / "asr").glob("*.json")):
+        payload = _read_json(asr_path) or {}
+        speaker = str(payload.get("speaker") or asr_path.stem)
+        for segment in payload.get("segments") or []:
+            if not isinstance(segment, dict):
+                continue
+            text = str(segment.get("text") or "").strip()
+            start, end = segment.get("start"), segment.get("end")
+            if (
+                text
+                and isinstance(start, (int, float))
+                and isinstance(end, (int, float))
+                and 0 <= float(start) < float(end)
+            ):
+                rows.append({
+                    "start": round(float(start), 3),
+                    "end": round(float(end), 3),
+                    "speaker": speaker,
+                    "speaker_uncertain": False,
+                    "text": text,
+                })
+    if not rows:
+        hypothesis = _read_json(run_dir / "hypothesis.json") or {}
+        if isinstance(hypothesis, dict):
+            for speaker, text in hypothesis.items():
+                if str(text).strip():
+                    rows.append({
+                        "start": None,
+                        "end": None,
+                        "speaker": str(speaker),
+                        "speaker_uncertain": False,
+                        "text": str(text).strip(),
+                    })
+    rows.sort(
+        key=lambda item: (
+            float(item["start"]) if item["start"] is not None else 1e18,
+            str(item.get("speaker") or ""),
+        )
+    )
+    return [
+        {"id": f"s{index:05d}", **row}
+        for index, row in enumerate(rows, 1)
+    ]
+
+
+def _summary_failure_markdown(
+    metrics: dict[str, Any],
+    error: str,
+) -> str:
+    evaluation = metrics.get("evaluation") or {}
+    overlap = metrics.get("overlap_cer") or {}
+    cpcer = evaluation.get("cpcer")
+    overlap_cer = overlap.get("cer")
+
+    def rate(value: Any) -> str:
+        return "不可用" if value is None else f"{100 * float(value):.2f}%"
+
+    return "\n".join([
+        "# GSS 自动增强结果",
+        "",
+        "GSS 语音处理已完成，但文本大模型摘要未成功生成。",
+        "",
+        f"- cpCER：{rate(cpcer)}",
+        f"- 重叠区间 CER：{rate(overlap_cer)}",
+        f"- 分离失败窗口：{(metrics.get('gss') or {}).get('failures')}",
+        "",
+        "## 摘要错误",
+        "",
+        error,
+    ])
+
+
+def _append_gss_automatic_metrics(
+    run_dir: Path,
+    metrics: dict[str, Any],
+) -> None:
+    """Append full-automatic diagnostics without reference annotations."""
+    summary_path = run_dir / "summary.md"
+    if not summary_path.is_file():
+        return
+    activity = metrics.get("activity") or {}
+    gss = metrics.get("gss") or {}
+    evaluation = metrics.get("evaluation") or {}
+    overlap_path = run_dir / "overlap_regions.json"
+    overlaps = _read_json(overlap_path) if overlap_path.is_file() else []
+    overlap_count = len(overlaps) if isinstance(overlaps, list) else 0
+    cpcer = evaluation.get("cpcer")
+    text = "\n".join([
+        "",
+        "## GSS 全自动运行信息",
+        "",
+        "- 运行模式：全自动；只使用音频中的说话活动和重叠检测。",
+        "- TextGrid：**未使用**，不参与日志、重叠检测、分离、ASR 或摘要。",
+        f"- 自动检测说话人数：{len(activity.get('speakers') or [])}",
+        f"- 自动检测重叠区间：{overlap_count} 个，"
+        f"累计 {float(activity.get('overlap_seconds') or 0.0):.2f} 秒",
+        f"- GSS 窗口：{gss.get('windows_processed', 0)}，"
+        f"失败 {gss.get('failures', 0)}",
+        f"- cpCER：{cpcer if cpcer is not None else '未计算（没有参考标注）'}",
+        "",
+    ])
+    with summary_path.open("a", encoding="utf-8") as stream:
+        stream.write(text)
+
+
+def _summarize_gss_run(
+    run_dir: Path,
+    *,
+    command_log: list[str],
+    timeout_seconds: int,
+) -> tuple[str, str | None]:
+    """Summarize GSS segments with the existing text-model route."""
+    summary_dir = run_dir / "summary_stage"
+    if summary_dir.exists() and any(summary_dir.iterdir()):
+        raise RuntimeError(f"GSS 摘要目录非空：{summary_dir}")
+    analysis_python = (
+        os.environ.get("MEETMIND_ANALYSIS_PYTHON", "").strip()
+        or sys.executable
+    )
+    command = [
+        analysis_python,
+        "-u",
+        str(PROJECT_ROOT / "run.py"),
+        "--route",
+        "text",
+        "--transcript",
+        str(run_dir / "segments.json"),
+        "--final-review",
+        "--out",
+        str(summary_dir),
+    ]
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        stdout = exc.stdout or ""
+        stderr = exc.stderr or ""
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode("utf-8", errors="replace")
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode("utf-8", errors="replace")
+        command_log.append(
+            f"\n===== GSS SUMMARY TIMEOUT =====\n{stdout}\n{stderr}"
+        )
+        return "failed", f"文本摘要超时（{timeout_seconds} 秒）"
+
+    command_log.append(
+        f"\n===== GSS SUMMARY COMMAND =====\n$ {' '.join(command)}\n"
+        f"===== STDOUT =====\n{completed.stdout or ''}\n"
+        f"===== STDERR =====\n{completed.stderr or ''}"
+    )
+    if completed.returncode != 0:
+        failed_run = _read_json(summary_dir / "run.json") or {}
+        error_type = str(failed_run.get("error_type") or "UnknownError")
+        return (
+            "failed",
+            f"文本摘要失败：{error_type}（退出码 {completed.returncode}），"
+            "详见运行日志",
+        )
+    for filename in ("summary.md", "summary.json", "raw_calls.json"):
+        source = summary_dir / filename
+        if source.is_file():
+            shutil.copy2(source, run_dir / filename)
+    if not (run_dir / "summary.md").is_file():
+        return "failed", "摘要命令结束，但没有生成 summary.md"
+    return "completed", None
+
+
+def run_route1_gss(
+    audio_path: str,
+    language: str = "zh",
+    device: str = "cuda",
+    num_speakers: int = -1,
+) -> dict[str, Any]:
+    """Run the optional AliMeeting GSS route behind the route-1 toggle."""
+    audio = _uploaded_file(audio_path, "GSS 路线音频")
+    if device != "cuda":
+        raise ValueError("GSS 全自动模式需要 CUDA；请打开开关后使用 cuda 设备")
+    if language not in ("zh", "en", "auto"):
+        raise ValueError("语言参数必须是 zh、en 或 auto")
+    try:
+        speaker_count = int(num_speakers)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("参会人数必须是 -1 或正整数") from exc
+    if speaker_count == 0 or speaker_count < -1:
+        raise ValueError("参会人数必须是 -1 或正整数")
+
+    run_id = _new_run_id("route1_gss")
+    run_dir = OUTPUT_ROOT / run_id
+    OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
+    analysis_python = (
+        os.environ.get("MEETMIND_ANALYSIS_PYTHON", "").strip()
+        or sys.executable
+    )
+    command = [
+        analysis_python,
+        "-u",
+        "-m",
+        "scripts.run_alimeeting_gss",
+        "--audio",
+        str(audio),
+        "--out",
+        str(run_dir),
+        "--diarization",
+        "auto",
+        "--num-speakers",
+        str(speaker_count),
+        "--language",
+        language,
+        "--device",
+        "cuda",
+        "--gss-context",
+        "1.5",
+        "--gss-iterations",
+        "20",
+        "--no-save-gss-window-audio",
+    ]
+    started = time.perf_counter()
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=7200,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        stdout = exc.stdout or ""
+        stderr = exc.stderr or ""
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode("utf-8", errors="replace")
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode("utf-8", errors="replace")
+        raise RuntimeError(
+            "GSS 自动分析超时（7200 秒）。\n" + stdout + "\n" + stderr
+        ) from exc
+
+    gss_elapsed = time.perf_counter() - started
+    log_parts = [
+        f"$ {' '.join(command)}",
+        "",
+        "===== GSS STDOUT =====",
+        completed.stdout or "",
+        "===== GSS STDERR =====",
+        completed.stderr or "",
+    ]
+    if completed.returncode != 0:
+        raise RuntimeError(
+            f"GSS 自动分析失败，退出码：{completed.returncode}\n\n"
+            + "\n".join(log_parts)[-30000:]
+        )
+    if not run_dir.is_dir():
+        raise RuntimeError("GSS 命令成功返回，但没有生成结果目录")
+
+    segments = _gss_segments(run_dir)
+    (run_dir / "segments.json").write_text(
+        json.dumps(segments, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    (run_dir / "transcript.txt").write_text(
+        _segments_to_transcript(segments),
+        encoding="utf-8",
+    )
+
+    summary_status, summary_error = _summarize_gss_run(
+        run_dir,
+        command_log=log_parts,
+        timeout_seconds=900,
+    )
+    metrics = _read_json(run_dir / "metrics.json") or {}
+    if summary_status != "completed":
+        (run_dir / "summary.md").write_text(
+            _summary_failure_markdown(
+                metrics,
+                summary_error or "未知摘要错误",
+            ),
+            encoding="utf-8",
+        )
+    _append_gss_automatic_metrics(run_dir, metrics)
+
+    gss_run = _read_json(run_dir / "run.json") or {}
+    audio_meta = gss_run.get("audio") or {}
+    timing = gss_run.get("timing") or {}
+    summary_run = _read_json(run_dir / "summary_stage" / "run.json") or {}
+    gss_run.update({
+        "route": "1",
+        "route_name": "01 级联处理 · GSS 自动增强",
+        "method": "gss_auto",
+        "gss_enabled": True,
+        "diarization_mode": "auto",
+        "textgrid_used": False,
+        "evaluation_reference_used": False,
+        "status": "completed",
+        "source": str(audio),
+        "source_sha256": _file_sha256(audio),
+        "asr_model": "sensevoice-small",
+        "audio_seconds": audio_meta.get("slice_duration_seconds"),
+        "elapsed_seconds": round(
+            float(timing.get("total_seconds") or 0.0)
+            + float(summary_run.get("elapsed_seconds") or 0.0),
+            3,
+        ),
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "summary_status": summary_status,
+        "summary_error": summary_error,
+        "text_model": summary_run.get("text_model"),
+    })
+    (run_dir / "run.json").write_text(
+        json.dumps(gss_run, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    (run_dir / "result.json").write_text(
+        json.dumps({
+            "method": "gss_auto",
+            "status": "completed",
+            "summary_status": summary_status,
+            "summary_error": summary_error,
+            "metrics": metrics,
+            "audio_seconds": audio_meta.get("slice_duration_seconds"),
+            "total_elapsed_seconds": round(time.perf_counter() - started, 3),
+        }, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    result = _collect_result(
+        run_dir,
+        run_id,
+        "01 级联处理 · GSS 自动增强",
+        "\n".join(log_parts),
+        completed.returncode,
+        audio,
+        gss_elapsed,
+    )
+    if summary_status != "completed":
+        result["status"] = (
+            "GSS 语音分析完成，但文本摘要失败；请查看运行日志。"
+        )
+    return result
 
 
 def run_route2(audio_path: str, task: str = "联合转写与摘要") -> dict[str, Any]:
@@ -674,20 +1034,51 @@ def _read_run_summary(run_dir: Path) -> str:
         parts = []
         if summary.get("overview"):
             parts.append(str(summary["overview"]))
-        for key, heading in (
-            ("decisions", "决策"),
-            ("actions", "行动项"),
-            ("risks", "风险与分歧"),
-        ):
-            values = summary.get(key) or []
-            if isinstance(values, list):
+        structured_fields = (
+            ("key_points", "point", "会议要点"),
+            ("speaker_views", "viewpoint", "说话人观点"),
+            ("tasks", "task", "任务"),
+            ("risks_or_disagreements", "text", "风险与分歧"),
+        )
+        has_structured_summary = any(
+            isinstance(summary.get(key), list)
+            for key, _, _ in structured_fields
+        )
+        if has_structured_summary:
+            for key, text_key, heading in structured_fields:
+                values = summary.get(key) or []
+                if not isinstance(values, list):
+                    continue
                 for item in values:
-                    if isinstance(item, dict):
-                        text = item.get("text")
-                        if text:
-                            parts.append(str(text))
-                    elif item:
-                        parts.append(str(item))
+                    if not isinstance(item, dict):
+                        continue
+                    text = str(item.get(text_key) or "").strip()
+                    if not text:
+                        continue
+                    if key == "speaker_views":
+                        text = f"{item.get('speaker') or 'UNKNOWN'}：{text}"
+                    if key == "tasks":
+                        text = (
+                            f"{text}；负责人：{item.get('owner') or '未明确'}；"
+                            f"期限：{item.get('deadline') or '未明确'}"
+                        )
+                    parts.append(f"{heading}：{text}")
+        else:
+            # Historical runs used decisions/actions/risks.
+            for key, heading in (
+                ("decisions", "决策"),
+                ("actions", "行动项"),
+                ("risks", "风险与分歧"),
+            ):
+                values = summary.get(key) or []
+                if isinstance(values, list):
+                    for item in values:
+                        if isinstance(item, dict):
+                            text = item.get("text")
+                            if text:
+                                parts.append(f"{heading}：{text}")
+                        elif item:
+                            parts.append(str(item))
         if parts:
             return "\n".join(parts)
 

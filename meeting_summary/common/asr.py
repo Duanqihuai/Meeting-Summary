@@ -311,6 +311,7 @@ def _decode(
     model: SenseVoiceRunner,
     path: str | Path,
     language: str,
+    use_itn: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], float]:
     audio_path = Path(path).resolve()
     if not audio_path.is_file():
@@ -320,7 +321,7 @@ def _decode(
         input=str(audio_path),
         cache={},
         language=language,
-        use_itn=True,
+        use_itn=use_itn,
         batch_size_s=20,
         merge_vad=True,
         merge_length_s=15,
@@ -372,9 +373,9 @@ def assign_ids(rows):
     ]
 
 
-def transcribe_words(model, path, language="zh"):
+def transcribe_words(model, path, language="zh", use_itn=True):
     """Run SenseVoice once and return words plus sentence-like raw segments."""
-    words, raw, duration = _decode(model, path, language)
+    words, raw, duration = _decode(model, path, language, use_itn=use_itn)
     print(
         f"ASR进度：{duration:.1f}/{duration:.1f} 秒，"
         f"{len(words)} 个词级时间戳",
